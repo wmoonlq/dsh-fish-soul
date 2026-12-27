@@ -40,15 +40,17 @@ function makeGuard({ risk = {}, db = memDb(), callLlm = null, sleep = () => unde
 	return { guard, db };
 }
 
-test('配置归一：缺省/非法值都有兜底，enabled 只认 true', () => {
+test('配置归一：缺省/非法值都有兜底，enabled 只认 true；频率限制默认 0=不限', () => {
 	const c = douyinRiskConfig(undefined);
 	assert.equal(c.enabled, false, '默认关闭');
-	assert.equal(c.maxPerDay, 20);
-	assert.equal(c.maxPerHour, 3);
+	assert.equal(c.maxPerDay, 0, '默认不按条数拦');
+	assert.equal(c.maxPerHour, 0, '默认不按条数拦');
+	assert.equal(c.minGapMs, 0);
 	assert.equal(c.unconfirmedToCooldown, 2);
 	const c2 = douyinRiskConfig({ enabled: true, maxPerHour: 0, similarityThreshold: 5, delayMinMs: 500, delayMaxMs: 100 });
 	assert.equal(c2.enabled, true);
-	assert.equal(c2.maxPerHour, 1, '下限夹到 1');
+	assert.equal(c2.maxPerHour, 0, '0 = 不限');
+	assert.equal(douyinRiskConfig({ maxPerHour: -3 }).maxPerHour, 0, '负数归一成 0（不限）');
 	assert.equal(c2.similarityThreshold, 1, '相似度阈值夹到 0~1');
 	assert.equal(c2.delayMaxMs, 500, 'delayMax 不能小于 delayMin');
 	assert.equal(douyinRiskConfig({ enabled: 'yes' }).enabled, false, '只认布尔 true');
@@ -105,6 +107,15 @@ test('限流：1 小时 / 24 小时上限与最小间隔等待', async () => {
 	assert.equal(r3.allow, true);
 	assert.ok(r3.waitedMs >= 3300 && r3.waitedMs <= 4000, `按最小间隔等约 3500ms（实际 ${r3.waitedMs}）`);
 	assert.equal(slept, r3.waitedMs);
+});
+
+test('不限频模式（maxPerDay/maxPerHour/minGap 均为 0）：发很多条也不按条数拦', async () => {
+	const { guard, db } = makeGuard({ risk: {} });
+	for (let i = 0; i < 10; i++) guard.record(`第 ${i} 条不一样的消息内容`, { ok: true, delivered: true, parts: [{ type: 'text' }] });
+	assert.ok(loadDouyinRiskState(db).sends.length >= 10, '时间戳照记，只是不拿来拦');
+	const r = await guard.prepare('再来一条不一样的话');
+	assert.equal(r.allow, true);
+	assert.equal(r.waitedMs, 0, '默认不等最小间隔');
 });
 
 test('内容查重：太像时用 LLM 改写；改写失败保持原文放行', async () => {
