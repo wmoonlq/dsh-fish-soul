@@ -177,6 +177,71 @@ test('连续 unconfirmed 触发自动冷却；delivered 重置连败；reset 能
 	assert.equal(loadDouyinRiskState(other.db).unconfirmedStreak, 0);
 });
 
+test('内容查重（气泡级）：任一气泡太像就改写；短气泡不查重；改写重试与链接保留', async () => {
+	const base = (texts) => ({ sends: [], texts, cooldownUntil: 0, cooldownReason: '', unconfirmedStreak: 0 });
+	const hist = [{ t: Date.now() - 1000, text: '这个给你看看' }];
+
+	// 整条回复里有一个气泡和历史太像 → 触发改写
+	let prompts = [];
+	const db1 = memDb();
+	saveDouyinRiskState(db1, base(hist));
+	const g1 = new DouyinRiskGuard({
+		db: () => db1,
+		getConfig: () => ({ douyin: { risk: { enabled: true, minGapMs: 0, similarityThreshold: 0.65, minDedupeChars: 6 } } }),
+		callLlm: async (p) => { prompts.push(p); return '刚刷到一个挺有意思的，发你看看'; }
+	});
+	const r1 = await g1.prepare('喏\n\n这个给你看看。');
+	assert.equal(r1.rewritten, true);
+	assert.equal(r1.text, '刚刷到一个挺有意思的，发你看看');
+	assert.equal(r1.similarity, 1);
+
+	// 短气泡「在」不参与查重（人本来就会反复说）
+	let called = 0;
+	const db2 = memDb();
+	saveDouyinRiskState(db2, base([{ t: Date.now() - 1000, text: '在' }]));
+	const g2 = new DouyinRiskGuard({
+		db: () => db2,
+		getConfig: () => ({ douyin: { risk: { enabled: true, minGapMs: 0, similarityThreshold: 0.5, minDedupeChars: 6 } } }),
+		callLlm: async () => { called += 1; return 'x'; }
+	});
+	const r2 = await g2.prepare('在');
+	assert.equal(r2.rewritten, false);
+	assert.equal(called, 0);
+
+	// 第一次改写还是太像 → 第二次再试；第二次明显不同才接受
+	let attempts = 0;
+	const db3 = memDb();
+	saveDouyinRiskState(db3, base(hist));
+	const g3 = new DouyinRiskGuard({
+		db: () => db3,
+		getConfig: () => ({ douyin: { risk: { enabled: true, minGapMs: 0, similarityThreshold: 0.65, minDedupeChars: 6 } } }),
+		callLlm: async () => { attempts += 1; return attempts === 1 ? '这个给你看看呀。' : '换了个视频，你瞅瞅'; }
+	});
+	const r3 = await g3.prepare('这个给你看看');
+	assert.equal(attempts, 2, '第一次改写仍太像 → 要重试');
+	assert.equal(r3.rewritten, true);
+	assert.equal(r3.text, '换了个视频，你瞅瞅');
+
+	// 链接必须原样保留：改写丢了链接就不采用
+	const db4 = memDb();
+	const link = 'https://www.douyin.com/video/1234567890';
+	saveDouyinRiskState(db4, base([{ t: Date.now() - 1000, text: `给你分享个好看的视频 ${link}` }]));
+	const g4 = new DouyinRiskGuard({
+		db: () => db4,
+		getConfig: () => ({ douyin: { risk: { enabled: true, minGapMs: 0, similarityThreshold: 0.6, minDedupeChars: 6 } } }),
+		callLlm: async () => '这个不错，你看看'
+	});
+	const r4 = await g4.prepare(`给你分享个好看的视频 ${link}`);
+	assert.equal(r4.rewritten, false, '改写漏掉链接必须拒绝');
+	assert.match(r4.text, /https:\/\/www\.douyin\.com\/video\/1234567890/);
+
+	// record 按气泡存历史
+	const { guard, db } = makeGuard({});
+	guard.record('第一段话\n\n第二段话', { ok: true, delivered: true });
+	const texts = loadDouyinRiskState(db).texts.map((x) => x.text);
+	assert.deepEqual(texts, ['第一段话', '第二段话']);
+});
+
 test('接上网关 sendDouyin：限流拦下不发；连续被吞后冷却；默认关闭时不拦', async () => {
 	const db = openDatabase();
 	const clearRisk = () => { db.prepare('DELETE FROM kv WHERE key = ?').run(DOUYIN_RISK_KV); };
