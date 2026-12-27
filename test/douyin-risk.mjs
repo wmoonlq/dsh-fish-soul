@@ -46,7 +46,7 @@ test('配置归一：缺省/非法值都有兜底，enabled 只认 true；频率
 	assert.equal(c.maxPerDay, 0, '默认不按条数拦');
 	assert.equal(c.maxPerHour, 0, '默认不按条数拦');
 	assert.equal(c.minGapMs, 0);
-	assert.equal(c.unconfirmedToCooldown, 2);
+	assert.equal(c.unconfirmedToCooldown, 0, '默认不自动冷却（不上锁）');
 	const c2 = douyinRiskConfig({ enabled: true, maxPerHour: 0, similarityThreshold: 5, delayMinMs: 500, delayMaxMs: 100 });
 	assert.equal(c2.enabled, true);
 	assert.equal(c2.maxPerHour, 0, '0 = 不限');
@@ -186,6 +186,15 @@ test('连续 unconfirmed 触发自动冷却；delivered 重置连败；reset 能
 	assert.equal(loadDouyinRiskState(other.db).unconfirmedStreak, 1);
 	other.guard.record('二', { ok: true, delivered: true });
 	assert.equal(loadDouyinRiskState(other.db).unconfirmedStreak, 0);
+
+	// unconfirmedToCooldown=0（默认）：被吞多少次都不自动冷却，永远放行
+	const free = makeGuard({ risk: {} });
+	free.guard.record('被吞一', { ok: true, delivered: false });
+	free.guard.record('被吞二', { ok: true, delivered: false });
+	free.guard.record('被吞三', { ok: true, delivered: false });
+	assert.equal(loadDouyinRiskState(free.db).cooldownUntil, 0, '默认不上锁');
+	const freePrepared = await free.guard.prepare('照样能发');
+	assert.equal(freePrepared.allow, true);
 });
 
 test('内容查重（气泡级）：任一气泡太像就改写；短气泡不查重；改写重试与链接保留', async () => {
